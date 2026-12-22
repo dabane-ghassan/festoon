@@ -9,9 +9,65 @@ import Meta from 'gi://Meta';
 import St from 'gi://St';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
-import * as PointerWatcher from 'resource:///org/gnome/shell/ui/pointerWatcher.js';
 
 const BUTTONS = Clutter.ModifierType.BUTTON1_MASK | Clutter.ModifierType.BUTTON2_MASK | Clutter.ModifierType.BUTTON3_MASK;
+
+/**
+ * Calls back when the pointer moves. GNOME Shell's own ui/pointerWatcher.js is gone in GNOME 51,
+ * so this listens to Mutter's cursor tracker, which every version has, and checks the position
+ * at most every `interval` ms. If that signal is missing, it polls the pointer instead.
+ */
+class PointerWatch {
+    constructor(interval, callback) {
+        this._interval = interval;
+        this._callback = callback;
+        this._last = [NaN, NaN];
+        this._pending = 0;
+        const backend = global.backend ?? global.stage?.context?.get_backend?.();
+        this._tracker = backend?.get_cursor_tracker?.() ?? null;
+        try {
+            this._signal = this._tracker?.connect('position-invalidated', () => this._schedule());
+        } catch (_e) {
+            this._signal = 0;
+        }
+        if (!this._signal) {
+            this._tracker = null;
+            this._poll = GLib.timeout_add(GLib.PRIORITY_DEFAULT, interval, () => {
+                this._check();
+                return GLib.SOURCE_CONTINUE;
+            });
+        }
+    }
+
+    _schedule() {
+        if (this._pending)
+            return;
+        this._pending = GLib.timeout_add(GLib.PRIORITY_DEFAULT, this._interval, () => {
+            this._pending = 0;
+            this._check();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _check() {
+        const [x, y] = global.get_pointer();
+        if (x === this._last[0] && y === this._last[1])
+            return;
+        this._last = [x, y];
+        this._callback(x, y);
+    }
+
+    destroy() {
+        if (this._signal)
+            this._tracker.disconnect(this._signal);
+        this._signal = 0;
+        for (const id of [this._pending, this._poll]) {
+            if (id)
+                GLib.source_remove(id);
+        }
+        this._pending = this._poll = 0;
+    }
+}
 
 /** Brings the line down when the pointer rests on the top bar. */
 export class TopBarWatcher {
@@ -21,7 +77,7 @@ export class TopBarWatcher {
         this._indicator = indicator;
         this._inside = false;
         this._dwell = 0;
-        this._watch = PointerWatcher.getPointerWatcher().addWatch(80, (x, y) => this._moved(x, y));
+        this._watch = new PointerWatch(80, (x, y) => this._moved(x, y));
         this._overview = Main.overview.connect('showing', () => keeper.tuck());
     }
 
@@ -89,7 +145,7 @@ export class TopBarWatcher {
         if (this._dwell)
             GLib.source_remove(this._dwell);
         this._dwell = 0;
-        this._watch?.remove?.();
+        this._watch?.destroy();
         this._watch = null;
         Main.overview.disconnect(this._overview);
     }
@@ -191,7 +247,8 @@ export class ClipboardWatcher {
 export class ScreenshotQuieter {
     constructor(settings) {
         this._settings = settings;
-        this._title = Gettext.dgettext('gnome-shell', 'Screenshot captured');
+        // "Screenshot captured" up to GNOME 50, "Screenshot Captured" from 51
+        this._titles = ['Screenshot captured', 'Screenshot Captured'].map(t => Gettext.dgettext('gnome-shell', t));
         // GNOME 45-49 make a new source per screenshot; GNOME 50 keeps one "Screen Capture" source
         for (const source of Main.messageTray.getSources?.() ?? [])
             this._watch(source);
@@ -202,7 +259,7 @@ export class ScreenshotQuieter {
         if (!['screenshot-recorded-symbolic', 'screenshooter-symbolic'].includes(source.iconName))
             return;
         source.connectObject?.('notification-added', (_s, notification) => {
-            if (!this._settings.get_boolean('quiet-screenshots') || notification.title !== this._title)
+            if (!this._settings.get_boolean('quiet-screenshots') || !this._titles.includes(notification.title))
                 return;
             notification.acknowledged = true;       // no banner
             GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
